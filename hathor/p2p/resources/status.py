@@ -84,9 +84,13 @@ class StatusResource(Resource):
         best_blockchain = to_serializable_best_blockchain(raw_best_blockchain)
         best_block_tips = [{'hash': best_block.hash_hex, 'height': best_block.static_metadata.height}]
 
+        my_peer = self.manager.connections.my_peer
         data = {
             'server': {
-                'id': str(self.manager.connections.my_peer.id),
+                'id': str(my_peer.id),
+                # The peer id used with peers that support ML-DSA, when this node has a post-quantum key besides
+                # the key of `id`.
+                'post_quantum_id': str(my_peer.post_quantum.id) if my_peer.post_quantum is not None else None,
                 'app_version': app,
                 'state': self.manager.state.value,
                 'network': self.manager.network,
@@ -175,6 +179,7 @@ StatusResource.openapi = {
                                     'value': {
                                         'server': {
                                             'id': '5578ab3bcaa861fb9d07135b8b167dd230d4487b147be8fd2c94a79bd349d123',
+                                            'post_quantum_id': None,
                                             'app_version': 'Hathor v0.14.0-beta',
                                             'state': 'READY',
                                             'network': 'testnet',

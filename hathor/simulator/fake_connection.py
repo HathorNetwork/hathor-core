@@ -23,18 +23,38 @@ if TYPE_CHECKING:
 logger = get_logger()
 
 
+class _FakeTLSConnection:
+    """Stand-in for the `OpenSSL.SSL.Connection` of a real TLS transport, as there is no TLS in a fake connection."""
+    __slots__ = ('tls_group_name', '_local_peer')
+
+    def __init__(self, tls_group_name: str | None, local_peer: PrivatePeer) -> None:
+        self.tls_group_name = tls_group_name
+        self._local_peer = local_peer
+
+    def get_certificate(self) -> X509:
+        # Every simulated peer supports ML-DSA, so each side sends its post-quantum certificate if it has one.
+        return X509.from_cryptography(self._local_peer.identities[0].certificate)
+
+    def get_group_name(self) -> str | None:
+        return self.tls_group_name
+
+
 class HathorStringTransport(StringTransport):
-    def __init__(self, peer: PrivatePeer, *, peer_address: IPv4Address | IPv6Address):
+    def __init__(self, peer: PrivatePeer, *, local_peer: PrivatePeer, peer_address: IPv4Address | IPv6Address):
         super().__init__(peerAddress=peer_address)
         self._peer = peer
+        self._tls_connection = _FakeTLSConnection('X25519MLKEM768', local_peer)
+
+    def getHandle(self) -> _FakeTLSConnection:
+        return self._tls_connection
 
     @property
     def peer(self) -> PublicPeer:
-        return self._peer.to_public_peer()
+        return self._peer.identities[0].to_public_peer()
 
     def getPeerCertificate(self) -> X509:
         assert isinstance(self._peer, PrivatePeer)
-        return X509.from_cryptography(self._peer.certificate)
+        return X509.from_cryptography(self._peer.identities[0].certificate)
 
 
 class FakeConnection:
@@ -90,7 +110,7 @@ class FakeConnection:
     def entrypoint(self) -> PeerEndpoint:
         entrypoint = PeerAddress.from_address(self.addr1)
         if self._fake_bootstrap_id is False:
-            return entrypoint.with_id(self.manager1.my_peer.id)
+            return entrypoint.with_id(self.manager1.my_peer.identities[0].id)
         return entrypoint.with_id(self._fake_bootstrap_id)
 
     @property
@@ -283,8 +303,12 @@ class FakeConnection:
             if connecting_peer.entrypoint.addr == self.entrypoint.addr:
                 connecting_peer.endpoint_deferred.callback(self._proto2)
 
-        self.tr1 = HathorStringTransport(self._proto2.my_peer, peer_address=self.addr2)
-        self.tr2 = HathorStringTransport(self._proto1.my_peer, peer_address=self.addr1)
+        self.tr1 = HathorStringTransport(
+            self._proto2.my_peer, local_peer=self._proto1.my_peer, peer_address=self.addr2,
+        )
+        self.tr2 = HathorStringTransport(
+            self._proto1.my_peer, local_peer=self._proto2.my_peer, peer_address=self.addr1,
+        )
         self._proto1.makeConnection(self.tr1)
         self._proto2.makeConnection(self.tr2)
         self.is_connected = True

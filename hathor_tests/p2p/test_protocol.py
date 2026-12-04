@@ -357,7 +357,7 @@ class HathorProtocolTestCase(unittest.TestCase):
         self.conn.run_one_step()
         self.conn.tr1.clear()
         self._send_cmd(self.conn.proto1, 'PEER-ID')
-        assert self.conn.peek_tr1_value() == b'ERROR Error processing "PEER-ID" command\r\n'
+        assert self.conn.peek_tr1_value().startswith(b'ERROR Unable to parse peer id. Reason: ')
         self.assertTrue(self.conn.tr1.disconnecting)
 
     def test_invalid_peer_id2(self) -> None:
@@ -365,7 +365,7 @@ class HathorProtocolTestCase(unittest.TestCase):
         self.conn.run_one_step()
         self.conn.tr1.clear()
         self._send_cmd(self.conn.proto1, 'PEER-ID', 'invalid_payload')
-        assert self.conn.peek_tr1_value() == b'ERROR Error processing "PEER-ID" command\r\n'
+        assert self.conn.peek_tr1_value().startswith(b'ERROR Unable to parse peer id. Reason: ')
         self.assertTrue(self.conn.tr1.disconnecting)
 
     def test_invalid_peer_id3(self) -> None:
@@ -373,7 +373,7 @@ class HathorProtocolTestCase(unittest.TestCase):
         self.conn.run_one_step()
         self.conn.tr1.clear()
         self._send_cmd(self.conn.proto1, 'PEER-ID', '{}')
-        assert self.conn.peek_tr1_value() == b'ERROR Error processing "PEER-ID" command\r\n'
+        assert self.conn.peek_tr1_value() == b"ERROR Unable to parse peer id. Reason: 'pubKey'\r\n"
         self.assertTrue(self.conn.tr1.disconnecting)
 
     def test_invalid_peer_id4(self) -> None:
@@ -387,7 +387,7 @@ class HathorProtocolTestCase(unittest.TestCase):
             'PEER-ID',
             json.dumps(data)
         )
-        assert self.conn.peek_tr1_value() == b'ERROR Error processing "PEER-ID" command\r\n'
+        assert self.conn.peek_tr1_value() == b"ERROR Unable to parse peer id. Reason: 'pubKey'\r\n"
         self.assertTrue(self.conn.tr1.disconnecting)
         self.assertTrue(self.conn.tr1.disconnecting)
 
@@ -403,7 +403,7 @@ class HathorProtocolTestCase(unittest.TestCase):
             'PEER-ID',
             json.dumps(data)
         )
-        assert self.conn.peek_tr1_value() == b'ERROR Error processing "PEER-ID" command\r\n'
+        assert self.conn.peek_tr1_value() == b'ERROR Unable to parse peer id. Reason: id does not match public key\r\n'
         self.assertTrue(self.conn.tr1.disconnecting)
 
     def test_valid_peer_id(self) -> None:

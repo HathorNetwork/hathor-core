@@ -10,6 +10,7 @@ import requests
 from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from cryptography.x509 import Certificate
@@ -84,9 +85,17 @@ async def discover_dns(host: str, test_mode: int = 0) -> list[PeerEndpoint]:
     return list(result)
 
 
-def generate_certificate(private_key: RSAPrivateKey, ca_file: str, ca_pkey_file: str) -> Certificate:
+def generate_certificate(
+    private_key: RSAPrivateKey | MLDSA87PrivateKey,
+    ca_file: str,
+    ca_pkey_file: str,
+) -> Certificate:
     """ Generate a certificate signed by the ca file passed as parameters
         This certificate is used to start the TLS connection between peers and contains the peer public key
+
+        The CA and its signature are RSA for any type of peer key. They give no security, as the CA private key is
+        public: a peer is authenticated by its own key, which signs the TLS handshake. The CA is kept because peers
+        running older versions require a certificate signed by it.
     """
     _BACKEND = default_backend()
 
@@ -95,6 +104,7 @@ def generate_certificate(private_key: RSAPrivateKey, ca_file: str, ca_pkey_file:
 
     with open(ca_pkey_file, 'rb') as f:
         ca_pkey = load_pem_private_key(f.read(), password=None, backend=_BACKEND)
+    assert isinstance(ca_pkey, RSAPrivateKey)
 
     public_key = private_key.public_key()
     builder = x509.CertificateBuilder()

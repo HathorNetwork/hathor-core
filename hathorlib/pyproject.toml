@@ -21,7 +21,7 @@ classifiers = [
 dependencies = [
     "base58>=2.1.1,<2.2.0",
     "structlog>=22.3.0,<22.4.0",
-    "cryptography>=42.0.5,<42.1.0",
+    "cryptography>=51.0.0,<51.1.0",
     "pycoin>=0.92,<0.93",
     "pydantic>=2.0,<3.0",
     "pyyaml>=6.0.1,<7.0.0",
@@ -44,7 +44,7 @@ python = ">=3.11,<4"
 base58 = "~2.1.1"
 structlog = {version = "~22.3.0"}
 aiohttp = {version = "~3.9.3", optional = true}
-cryptography = "~42.0.5"
+cryptography = "~51.0.0"
 pycoin = "~0.92"
 pydantic = "^2.0"
 pyyaml = "^6.0.1"

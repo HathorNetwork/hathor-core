@@ -50,10 +50,14 @@ def test_manager_connection_transitivity() -> None:
             for _, status_url in endpoint_status_pairs
         ]
 
-        all_peer_ids = set(status['server']['id'] for status in statuses)
+        # The nodes have both an RSA and an ML-DSA key, and they all support ML-DSA, so they know each other by
+        # their post-quantum ids.
+        all_peer_ids = set(status['server']['post_quantum_id'] for status in statuses)
+        assert None not in all_peer_ids
+        assert all_peer_ids.isdisjoint(status['server']['id'] for status in statuses)
 
         for status in statuses:
-            peer_id = status['server']['id']
+            peer_id = status['server']['post_quantum_id']
             all_other_peer_ids = all_peer_ids - {peer_id}
             connected_peer_ids = {i['id'] for i in status['connections']['connected_peers']}
             assert all_other_peer_ids == connected_peer_ids

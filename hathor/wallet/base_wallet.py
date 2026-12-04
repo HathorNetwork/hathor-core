@@ -73,7 +73,7 @@ def extract_key_bytes(key: object) -> tuple[bytes, bytes]:
     from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
     if isinstance(key, ec.EllipticCurvePrivateKey):
-        privkey_bytes = key.private_numbers().private_value.to_bytes(32, 'big')  # type: ignore[attr-defined]
+        privkey_bytes = key.private_numbers().private_value.to_bytes(32, 'big')
         pubkey_bytes = key.public_key().public_bytes(
             encoding=Encoding.X962,
             format=PublicFormat.CompressedPoint,

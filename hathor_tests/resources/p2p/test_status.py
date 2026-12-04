@@ -34,6 +34,10 @@ class StatusTest(_BaseResourceTest._ResourceTest):
         data = response.json_value()
 
         server_data = data.get('server')
+        self.assertEqual(server_data['id'], str(self.manager.connections.my_peer.id))
+        # This node only has one key.
+        self.assertIsNone(self.manager.connections.my_peer.post_quantum)
+        self.assertIsNone(server_data['post_quantum_id'])
         self.assertEqual(server_data['app_version'], 'Hathor v{}'.format(hathor.__version__))
         self.assertEqual(server_data['network'], 'testnet')
         self.assertGreater(server_data['uptime'], 0)
@@ -112,3 +116,14 @@ class StatusTest(_BaseResourceTest._ResourceTest):
         self.assertEqual(len(connecting), 1)
         self.assertEqual(connecting[0]['address'], address)
         self.assertIsNotNone(connecting[0]['deferred'])
+
+    @inlineCallbacks
+    def test_post_quantum_id(self):
+        from hathor.p2p.peer import PrivatePeer
+        peer = PrivatePeer.auto_generated_with_both_keys()
+        manager = self.create_peer('testnet', peer=peer)
+        response = yield StubSite(StatusResource(manager)).get("status")
+        server_data = response.json_value()['server']
+        self.assertEqual(server_data['id'], str(peer.id))
+        self.assertEqual(server_data['post_quantum_id'], str(peer.post_quantum.id))
+        self.assertNotEqual(server_data['id'], server_data['post_quantum_id'])
