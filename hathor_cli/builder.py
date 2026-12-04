@@ -26,7 +26,7 @@ from hathor.nanocontracts.nc_exec_logs import NCLogStorage
 from hathor.nanocontracts.runner.runner import RunnerFactory
 from hathor.p2p.connection_slot import SlotsManager, SlotsManagerSettings
 from hathor.p2p.manager import ConnectionsManager
-from hathor.p2p.peer import PrivatePeer
+from hathor.p2p.peer import PrivatePeer, warn_if_peer_key_is_not_post_quantum
 from hathor.p2p.peer_endpoint import PeerEndpoint
 from hathor.p2p.utils import discover_hostname, get_genesis_short_hash
 from hathor.pubsub import PubSubManager
@@ -94,7 +94,8 @@ class CliBuilder:
         if self._args.peer:
             peer = PrivatePeer.create_from_json_path(self._args.peer)
         else:
-            peer = PrivatePeer.auto_generated()
+            peer = PrivatePeer.auto_generated_with_both_keys()
+        warn_if_peer_key_is_not_post_quantum(peer)
         python = f'{platform.python_version()}-{platform.python_implementation()}'
 
         self.log.info(
@@ -103,6 +104,7 @@ class CliBuilder:
             pid=os.getpid(),
             genesis=get_genesis_short_hash(),
             my_peer_id=str(peer.id),
+            my_post_quantum_peer_id=str(peer.post_quantum.id) if peer.post_quantum is not None else None,
             python=python,
             platform=platform.platform(),
             settings=settings_source,

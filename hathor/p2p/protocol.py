@@ -102,6 +102,8 @@ class HathorProtocol:
     ) -> None:
         self._settings = settings
         self.my_peer = my_peer
+        # The identity of `my_peer` used in this connection, set when the PEER-ID state is entered.
+        self.my_identity: PrivatePeer = my_peer
         self.connections = p2p_manager
 
         assert p2p_manager.manager is not None
@@ -381,7 +383,7 @@ class HathorProtocol:
         """ Update a peer information in our storage, the manager's connection loop will pick it later.
         """
         # ignore when the remote echo backs our own peer
-        if peer.id == self.my_peer.id:
+        if peer.id in self.my_peer.ids:
             return
         # ignore peers we've already connected to
         if peer.id in self.connections.verified_peer_storage:

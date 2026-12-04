@@ -71,7 +71,7 @@ def test_get_hashed_poa_data() -> None:
 def test_verify_poa() -> None:
     def get_signer() -> tuple[PoaSigner, bytes]:
         private_key = ec.generate_private_key(ec.SECP256K1())
-        private_key_bytes = get_private_key_bytes(private_key)  # type: ignore[arg-type]
+        private_key_bytes = get_private_key_bytes(private_key)
         public_key = private_key.public_key()
         public_key_bytes = get_public_key_bytes_compressed(public_key)
         address = get_address_b58_from_public_key(public_key)

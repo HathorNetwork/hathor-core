@@ -15,7 +15,6 @@ from cryptography.hazmat.primitives.serialization import (
     load_der_private_key,
 )
 
-from hathor.util import not_none
 from hathorlib.exceptions import InvalidAddress
 from hathorlib.utils.address import (  # noqa: F401
     decode_address,
@@ -70,7 +69,10 @@ def get_private_key_bytes(private_key: ec.EllipticCurvePrivateKeyWithSerializati
 def get_private_key_from_bytes(private_key_bytes: bytes,
                                password: Optional[bytes] = None) -> ec.EllipticCurvePrivateKeyWithSerialization:
     """Returns the cryptography ec.EllipticCurvePrivateKey from bytes"""
-    return not_none(load_der_private_key(private_key_bytes, password, _BACKEND))
+    private_key = load_der_private_key(private_key_bytes, password, _BACKEND)
+    if not isinstance(private_key, ec.EllipticCurvePrivateKey):
+        raise ValueError(f'not an elliptic curve private key: {type(private_key).__name__}')
+    return private_key
 
 
 def get_address_from_public_key(public_key):

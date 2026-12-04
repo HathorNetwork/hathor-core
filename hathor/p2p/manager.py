@@ -775,10 +775,10 @@ class ConnectionsManager:
         """
         assert protocol.peer is not None
         assert protocol.peer.id is not None
-        assert protocol.my_peer.id is not None
         other_connection = self.connected_peers[protocol.peer.id]
         is_outbound = protocol.connection_type.is_outbound()
-        if bytes(protocol.my_peer.id) > bytes(protocol.peer.id):
+        # XXX: The peer compares the same two ids, so this must be the id it knows us by in this connection.
+        if bytes(protocol.my_identity.id) > bytes(protocol.peer.id):
             # connection started by me is kept
             if is_outbound:
                 # other connection is dropped

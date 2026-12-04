@@ -26,21 +26,22 @@ import base64
 import hashlib
 import json
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from functools import cached_property
 from math import inf
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from OpenSSL.crypto import X509, PKey
+from cryptography.hazmat.primitives.asymmetric import mldsa, padding, rsa
+from OpenSSL import SSL
+from OpenSSL.crypto import FILETYPE_ASN1, X509, PKey, load_privatekey
 from structlog import get_logger
 from twisted.internet.interfaces import ISSLTransport
 from twisted.internet.ssl import Certificate, CertificateOptions, TLSVersion, trustRootFromCertificates
-from typing_extensions import Self
+from typing_extensions import Self, assert_never
 
 from hathor.conf.get_settings import get_global_settings
 from hathor.conf.settings import HathorSettings
@@ -56,7 +57,7 @@ if TYPE_CHECKING:
 logger = get_logger()
 
 
-class InvalidPeerIdException(Exception):
+class InvalidPeerIdException(ValueError):
     pass
 
 
@@ -64,23 +65,121 @@ class PeerFlags(str, Enum):
     RETRIES_EXCEEDED = 'retries_exceeded'
 
 
-def _parse_pubkey(pubkey_string: str) -> rsa.RSAPublicKey:
+class PeerKeyType(StrEnum):
+    """The signature scheme of a peer identity key.
+
+    The same key signs the TLS handshake, so the handshake proves possession of the key the peer id is derived from.
+    """
+    # RSA-2048. It is not post-quantum safe, but it is the only type that peers running older versions support.
+    RSA = 'rsa'
+    # ML-DSA-87 (FIPS 204), a post-quantum signature scheme. Peers running older versions cannot connect to it.
+    ML_DSA_87 = 'ml-dsa-87'
+
+
+PeerPublicKey: TypeAlias = rsa.RSAPublicKey | mldsa.MLDSA87PublicKey
+PeerPrivateKey: TypeAlias = rsa.RSAPrivateKey | mldsa.MLDSA87PrivateKey
+
+# Domain separation for messages signed with an ML-DSA peer key outside of TLS.
+_ML_DSA_SIGNATURE_CONTEXT: bytes = b'hathor-p2p-peer'
+
+# The only TLS 1.3 key-exchange groups this node offers and accepts, in order of preference. The first one is a hybrid
+# of X25519 and ML-KEM-768 (FIPS 203), used with every peer that has it. The second one is not post-quantum and is
+# there for peers running versions without ML-KEM support.
+# XXX: These are set explicitly, instead of left to the defaults of OpenSSL, so an OpenSSL upgrade does not change
+#      what nodes negotiate.
+TLS_GROUPS: tuple[str, ...] = ('X25519MLKEM768', 'X25519')
+
+# The format is the one of `SSL_CTX_set1_groups_list()`: `/` separates groups by preference, so the first one is
+# selected whenever the other side supports it, and `*` makes a client send a key share for the group, which avoids
+# an extra round trip with the peers that only support the second one.
+_TLS_GROUPS_LIST: bytes = '/'.join(f'*{group}' for group in TLS_GROUPS).encode()
+
+# The groups in `TLS_GROUPS` that include a post-quantum KEM.
+POST_QUANTUM_TLS_GROUPS: frozenset[str] = frozenset({'X25519MLKEM768'})
+
+_UNSUPPORTED_KEY_MESSAGE = 'unsupported key type, peer keys must be either RSA or ML-DSA-87'
+
+
+def _parse_pubkey(pubkey_string: str) -> PeerPublicKey:
     """ Helper function to parse a public key from string."""
     public_key_der = base64.b64decode(pubkey_string)
     public_key = serialization.load_der_public_key(data=public_key_der, backend=default_backend())
-    assert public_key is not None
+    if not isinstance(public_key, (rsa.RSAPublicKey, mldsa.MLDSA87PublicKey)):
+        raise InvalidPeerIdException(_UNSUPPORTED_KEY_MESSAGE)
     return public_key
 
 
-def _parse_privkey(privkey_string: str) -> rsa.RSAPrivateKeyWithSerialization:
+def _parse_privkey(privkey_string: str) -> PeerPrivateKey:
     """ Helper function to parse a private key from string."""
     private_key_der = base64.b64decode(privkey_string)
     private_key = serialization.load_der_private_key(data=private_key_der, password=None, backend=default_backend())
-    assert private_key is not None
+    if not isinstance(private_key, (rsa.RSAPrivateKey, mldsa.MLDSA87PrivateKey)):
+        raise InvalidPeerIdException(_UNSUPPORTED_KEY_MESSAGE)
     return private_key
 
 
-def _calculate_peer_id(public_key: rsa.RSAPublicKey) -> PeerId:
+def is_post_quantum_tls_group(group_name: str | None) -> bool:
+    """Return whether a negotiated TLS key-exchange group includes a post-quantum KEM."""
+    return group_name in POST_QUANTUM_TLS_GROUPS
+
+
+def get_tls_group_name(protocol: HathorProtocol) -> str | None:
+    """Return the name of the key-exchange group negotiated by the connection's TLS handshake."""
+    assert protocol.transport is not None
+    # XXX: `getHandle()` returns the `OpenSSL.SSL.Connection` of a TLS transport, see the FIXME in
+    #      `PublicPeer.validate_certificate()` about the transport's type.
+    connection = cast(SSL.Connection, protocol.transport.getHandle())  # type: ignore[attr-defined]
+    return connection.get_group_name()
+
+
+def warn_if_peer_key_is_not_post_quantum(peer: PrivatePeer) -> None:
+    """Log a warning asking the operator to add an ML-DSA-87 key if the node only has an RSA peer key."""
+    if not peer.has_post_quantum_key:
+        logger.warn(
+            'This node only has an RSA peer identity key, which is not post-quantum safe. Add an ML-DSA-87 key to '
+            'the peer file with `hathor-cli gen_peer_id --upgrade <peer file>`. The RSA key and its peer id are '
+            'kept for peers running versions without ML-DSA support, and the node gets a second peer id, used with '
+            'all other peers.',
+            peer_id=str(peer.id),
+        )
+
+
+def _set_tls_groups(ctx: SSL.Context, groups_list: bytes) -> None:
+    """Set the key-exchange groups a TLS context offers and accepts."""
+    # XXX: pyOpenSSL has no public API for this, so OpenSSL is called through its bindings. `curves` is the old name
+    #      of `groups` in OpenSSL, and the only one the bindings have.
+    result = SSL._lib.SSL_CTX_set1_curves_list(ctx._context, groups_list)
+    if result != 1:
+        raise ValueError(f'unable to set the TLS key-exchange groups: {groups_list!r}')
+
+
+class _PeerCertificateOptions(CertificateOptions):
+    """Certificate options with the key-exchange groups of `TLS_GROUPS` that can hold more than one certificate.
+
+    Each certificate has a key of a different type. OpenSSL keeps one certificate per key type and, in each
+    handshake, sends the one the other side supports, preferring ML-DSA. This is what lets a node with both an RSA
+    and an ML-DSA key connect to any peer.
+    """
+
+    def __init__(self, *, extra_certificates_and_keys: list[tuple[X509, PKey]], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._extra_certificates_and_keys = extra_certificates_and_keys
+        self._is_context_configured = False
+
+    def getContext(self) -> SSL.Context:
+        # XXX: The parent creates the context once and returns the same one afterwards.
+        ctx: SSL.Context = super().getContext()
+        if not self._is_context_configured:
+            _set_tls_groups(ctx, _TLS_GROUPS_LIST)
+            for certificate, private_key in self._extra_certificates_and_keys:
+                ctx.use_certificate(certificate)
+                ctx.use_privatekey(private_key)
+                ctx.check_privatekey()
+            self._is_context_configured = True
+        return ctx
+
+
+def _calculate_peer_id(public_key: PeerPublicKey) -> PeerId:
     """ Helper function to calculate a peer id from a public key."""
     public_der = public_key.public_bytes(
         encoding=serialization.Encoding.DER,
@@ -262,11 +361,22 @@ class PublicPeer:
     """
 
     _peer: UnverifiedPeer
-    public_key: rsa.RSAPublicKey
+    public_key: PeerPublicKey
 
     @property
     def id(self) -> PeerId:
         return self._peer.id
+
+    @property
+    def key_type(self) -> PeerKeyType:
+        """The signature scheme of this peer's identity key."""
+        match self.public_key:
+            case rsa.RSAPublicKey():
+                return PeerKeyType.RSA
+            case mldsa.MLDSA87PublicKey():
+                return PeerKeyType.ML_DSA_87
+            case _:
+                assert_never(self.public_key)
 
     @property
     def info(self) -> PeerInfo:
@@ -352,12 +462,18 @@ class PublicPeer:
         """ Verify a signature of a data. Both must be of type `bytes`.
         """
         try:
-            self.public_key.verify(
-                signature,
-                data,
-                padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH),
-                hashes.SHA256(),
-            )
+            match self.public_key:
+                case rsa.RSAPublicKey():
+                    self.public_key.verify(
+                        signature,
+                        data,
+                        padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH),
+                        hashes.SHA256(),
+                    )
+                case mldsa.MLDSA87PublicKey():
+                    self.public_key.verify(signature, data, _ML_DSA_SIGNATURE_CONTEXT)
+                case _:
+                    assert_never(self.public_key)
         except InvalidSignature:
             return False
         else:
@@ -383,11 +499,81 @@ class PublicPeer:
 @dataclass
 class PrivatePeer:
     """ Represents a peer that can be used to sign messages, and thus communicate from.
+
+    A node may have two identities: an RSA one, for peers running versions without ML-DSA support, and a
+    post-quantum one, held by `post_quantum`, for all other peers. Each identity has its own key and its own peer id,
+    and both share the same `PeerInfo`. Which one is used in a connection is decided by the TLS handshake, see
+    `get_connection_identity()`.
     """
 
     _public_peer: PublicPeer
-    private_key: rsa.RSAPrivateKeyWithSerialization
+    private_key: PeerPrivateKey
     _source_file: str | None = None
+    # The post-quantum identity of this node. Only an RSA peer can have one, and it is always an ML-DSA-87 peer.
+    post_quantum: PrivatePeer | None = None
+
+    # XXX: `post_quantum` is never changed after the peer is created, so what depends on it can be cached.
+    @cached_property
+    def identities(self) -> tuple[PrivatePeer, ...]:
+        """All the identities of this node, the one preferred by upgraded peers first."""
+        if self.post_quantum is not None:
+            return (self.post_quantum, self)
+        return (self,)
+
+    @cached_property
+    def ids(self) -> frozenset[PeerId]:
+        """The peer ids of all the identities of this node."""
+        return frozenset(identity.id for identity in self.identities)
+
+    @property
+    def has_post_quantum_key(self) -> bool:
+        """Whether this node has an identity with a post-quantum key."""
+        return any(identity.key_type != PeerKeyType.RSA for identity in self.identities)
+
+    def get_connection_identity(self, protocol: HathorProtocol) -> PrivatePeer:
+        """Return the identity this node used in the TLS handshake of a connection.
+
+        When a node has two identities, both certificates are available to TLS, which sends the ML-DSA one to peers
+        that support it and the RSA one to the others. The identity announced to the peer must be the one whose
+        certificate was sent, as that is what the peer validates.
+        """
+        if len(self.identities) == 1:
+            return self
+        assert protocol.transport is not None
+        # XXX: see `get_tls_group_name()` about `getHandle()`.
+        connection = cast(SSL.Connection, protocol.transport.getHandle())  # type: ignore[attr-defined]
+        certificate = connection.get_certificate()
+        assert certificate is not None
+        sent_public_key = base64.b64encode(certificate.to_cryptography().public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )).decode('utf-8')
+        for identity in self.identities:
+            if identity.get_public_key() == sent_public_key:
+                return identity
+        raise AssertionError('the TLS certificate must be from one of the identities')
+
+    def with_post_quantum_key(self) -> PrivatePeer:
+        """Return a copy of this RSA peer with a new ML-DSA-87 key, that is, with a post-quantum identity."""
+        if self.key_type != PeerKeyType.RSA or self.post_quantum is not None:
+            raise ValueError('only a peer with just an RSA key can get a post-quantum key')
+        ml_dsa_private_key = mldsa.MLDSA87PrivateKey.generate()
+        ml_dsa_public_key = ml_dsa_private_key.public_key()
+        post_quantum = PrivatePeer(
+            _public_peer=PublicPeer(
+                _peer=UnverifiedPeer(id=_calculate_peer_id(ml_dsa_public_key), info=self.info),
+                public_key=ml_dsa_public_key,
+            ),
+            private_key=ml_dsa_private_key,
+        )
+        peer = PrivatePeer(
+            _public_peer=self._public_peer,
+            private_key=self.private_key,
+            _source_file=self._source_file,
+            post_quantum=post_quantum,
+        )
+        peer.validate()
+        return peer
 
     @property
     def id(self) -> PeerId:
@@ -398,8 +584,13 @@ class PrivatePeer:
         return self._public_peer._peer.info
 
     @property
-    def public_key(self) -> rsa.RSAPublicKey:
+    def public_key(self) -> PeerPublicKey:
         return self._public_peer.public_key
+
+    @property
+    def key_type(self) -> PeerKeyType:
+        """The signature scheme of this peer's identity key."""
+        return self._public_peer.key_type
 
     def to_unverified_peer(self) -> UnverifiedPeer:
         """Convert to a simple UnverifiedPeer."""
@@ -427,10 +618,18 @@ class PrivatePeer:
             # TODO encryption_algorithm=serialization.BestAvailableEncryption(b'mypassword')
             encryption_algorithm=serialization.NoEncryption(),
         )
-        return {
+        data = {
             **self._public_peer.to_json(),
+            # XXX: Unlike what is sent to other peers, the peer file has all the entrypoints, including IPv6 ones.
+            'entrypoints': self.info.entrypoints_as_str(),
             'privKey': base64.b64encode(private_der).decode('utf-8'),
         }
+        if self.post_quantum is not None:
+            # XXX: The RSA identity stays at the top level, where versions without ML-DSA support expect it, so the
+            #      same file works with them.
+            post_quantum_data = self.post_quantum.to_json_private()
+            data['postQuantum'] = {key: post_quantum_data[key] for key in ('id', 'pubKey', 'privKey')}
+        return data
 
     def get_public_key(self) -> str:
         """ Return the public key in DER encoding as an `str`.
@@ -441,14 +640,39 @@ class PrivatePeer:
     def create_from_json(cls, data: dict[str, Any]) -> Self:
         private_key = _parse_privkey(data['privKey'])
         public_peer = PublicPeer.create_from_json(data)
+
+        post_quantum: PrivatePeer | None = None
+        post_quantum_data = data.get('postQuantum')
+        if post_quantum_data is not None:
+            if not isinstance(post_quantum_data, dict) or set(post_quantum_data) != {'id', 'pubKey', 'privKey'}:
+                raise InvalidPeerIdException('`postQuantum` must have exactly `id`, `pubKey` and `privKey`')
+            if not all(isinstance(value, str) for value in post_quantum_data.values()):
+                raise InvalidPeerIdException('`postQuantum` values must be strings')
+            post_quantum = PrivatePeer(
+                _public_peer=PublicPeer(
+                    # Both identities share the same info, most importantly the entrypoints.
+                    _peer=UnverifiedPeer(id=PeerId(post_quantum_data['id']), info=public_peer.info),
+                    public_key=_parse_pubkey(post_quantum_data['pubKey']),
+                ),
+                private_key=_parse_privkey(post_quantum_data['privKey']),
+            )
+
         obj = cls(
             _public_peer=public_peer,
-            private_key=private_key
+            private_key=private_key,
+            post_quantum=post_quantum,
         )
         obj.validate()
         return obj
 
     def validate(self) -> None:
+        if self.post_quantum is not None:
+            if self.key_type != PeerKeyType.RSA or self.post_quantum.key_type != PeerKeyType.ML_DSA_87:
+                raise InvalidPeerIdException('a peer with two keys must have an RSA key and an ML-DSA-87 key')
+            if self.post_quantum.post_quantum is not None:
+                raise InvalidPeerIdException('a post-quantum identity cannot have another one')
+            assert self.post_quantum.info is self.info  # allow-is
+            self.post_quantum.validate()
         self._public_peer.validate()
         public_der1 = self._public_peer.public_key.public_bytes(
             encoding=serialization.Encoding.DER,
@@ -462,17 +686,34 @@ class PrivatePeer:
             raise InvalidPeerIdException('private/public pair does not match')
 
     @classmethod
-    def auto_generated(cls, key_size: int = 2048) -> Self:
+    def auto_generated_with_both_keys(cls) -> PrivatePeer:
+        """Generate a peer with both an RSA key and an ML-DSA-87 key, which any other peer can connect to."""
+        return cls.auto_generated(key_type=PeerKeyType.RSA).with_post_quantum_key()
+
+    @classmethod
+    def auto_generated(cls, key_size: int = 2048, *, key_type: PeerKeyType = PeerKeyType.RSA) -> Self:
         """ Generate a random pair of private key and public key.
         It also calculates the id of this peer, based on its public key.
+
+        The default key type is RSA because it is the only one that peers running older versions can connect to.
+        `key_size` is only used for RSA keys. See also `auto_generated_with_both_keys()`.
         """
-        # https://security.stackexchange.com/questions/5096/rsa-vs-dsa-for-ssh-authentication-keys
-        private_key = rsa.generate_private_key(
-            public_exponent=65537,
-            key_size=key_size,
-            backend=default_backend(),
-        )
-        public_key = private_key.public_key()
+        private_key: PeerPrivateKey
+        public_key: PeerPublicKey
+        match key_type:
+            case PeerKeyType.RSA:
+                # https://security.stackexchange.com/questions/5096/rsa-vs-dsa-for-ssh-authentication-keys
+                rsa_private_key = rsa.generate_private_key(
+                    public_exponent=65537,
+                    key_size=key_size,
+                    backend=default_backend(),
+                )
+                private_key, public_key = rsa_private_key, rsa_private_key.public_key()
+            case PeerKeyType.ML_DSA_87:
+                ml_dsa_private_key = mldsa.MLDSA87PrivateKey.generate()
+                private_key, public_key = ml_dsa_private_key, ml_dsa_private_key.public_key()
+            case _:
+                assert_never(key_type)
         return cls(
             _public_peer=PublicPeer(
                 _peer=UnverifiedPeer(id=_calculate_peer_id(public_key)),
@@ -484,11 +725,17 @@ class PrivatePeer:
     def sign(self, data: bytes) -> bytes:
         """ Sign any data (of type `bytes`).
         """
-        return self.private_key.sign(
-            data,
-            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH),
-            hashes.SHA256(),
-        )
+        match self.private_key:
+            case rsa.RSAPrivateKey():
+                return self.private_key.sign(
+                    data,
+                    padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH),
+                    hashes.SHA256(),
+                )
+            case mldsa.MLDSA87PrivateKey():
+                return self.private_key.sign(data, _ML_DSA_SIGNATURE_CONTEXT)
+            case _:
+                assert_never(self.private_key)
 
     @cached_property
     def certificate(self) -> x509.Certificate:
@@ -510,8 +757,7 @@ class PrivatePeer:
         The result is cached so subsequent calls are really cheap.
         """
         _settings = self._public_peer._peer.info._settings
-        openssl_certificate = X509.from_cryptography(self.certificate)
-        openssl_pkey = PKey.from_cryptography_key(self.private_key)
+        openssl_certificate, openssl_pkey = self._get_openssl_certificate_and_key()
 
         with open(_settings.CA_FILEPATH, 'rb') as f:
             ca = x509.load_pem_x509_certificate(data=f.read(), backend=default_backend())
@@ -522,13 +768,28 @@ class PrivatePeer:
 
         # We should not use a ContextFactory
         # https://twistedmatrix.com/documents/19.7.0/api/twisted.protocols.tls.TLSMemoryBIOFactory.html
-        certificate_options = CertificateOptions(
+        certificate_options = _PeerCertificateOptions(
             privateKey=openssl_pkey,
             certificate=openssl_certificate,
             trustRoot=trust_root,
-            raiseMinimumTo=TLSVersion.TLSv1_3
+            raiseMinimumTo=TLSVersion.TLSv1_3,
+            extra_certificates_and_keys=[
+                identity._get_openssl_certificate_and_key() for identity in self.identities if identity is not self
+            ],
         )
         return certificate_options
+
+    def _get_openssl_certificate_and_key(self) -> tuple[X509, PKey]:
+        """Return the certificate and the private key of this identity, alone, as pyOpenSSL objects."""
+        # XXX: pyOpenSSL does not accept ML-DSA keys from `cryptography`, neither in `PKey.from_cryptography_key()`
+        #      nor directly in `Context.use_privatekey()`, so the key goes through its DER encoding into a `PKey`,
+        #      even though passing a `PKey` is deprecated.
+        private_der = self.private_key.private_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+        return X509.from_cryptography(self.certificate), load_privatekey(FILETYPE_ASN1, private_der)
 
     @classmethod
     def create_from_json_path(cls, path: str) -> Self:
@@ -545,11 +806,12 @@ class PrivatePeer:
 
         new_peer = PrivatePeer.create_from_json_path(self._source_file)
 
-        if new_peer.id != self.id:
+        if new_peer.ids != self.ids:
+            # XXX: This includes a file that got or lost its post-quantum identity, which requires a restart.
             logger.error(
-                'Ignoring peer id file update because the peer_id does not match.',
-                current_peer_id=self.id,
-                new_peer_id=new_peer.id,
+                'Ignoring peer id file update because the peer ids do not match.',
+                current_peer_ids=sorted(str(peer_id) for peer_id in self.ids),
+                new_peer_ids=sorted(str(peer_id) for peer_id in new_peer.ids),
             )
             return
 

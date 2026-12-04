@@ -7,7 +7,7 @@ from structlog import get_logger
 
 from hathor.conf.settings import HathorSettings
 from hathor.p2p.messages import ProtocolMessages
-from hathor.p2p.peer import PublicPeer
+from hathor.p2p.peer import PeerKeyType, PublicPeer, get_tls_group_name, is_post_quantum_tls_group
 from hathor.p2p.peer_id import PeerId
 from hathor.p2p.states.base import BaseState
 from hathor.util import json_dumps, json_loads
@@ -38,6 +38,9 @@ class PeerIdState(BaseState):
         self.should_relay_ipv6_entrypoints: bool = self._settings.CAPABILITY_IPV6 in common_capabilities
 
     def on_enter(self) -> None:
+        if self.protocol.use_ssl:
+            # A node with two identities announces the one its side of the TLS handshake used.
+            self.protocol.my_identity = self.protocol.my_peer.get_connection_identity(self.protocol)
         self.send_peer_id()
 
     def send_ready(self) -> None:
@@ -59,7 +62,7 @@ class PeerIdState(BaseState):
             self.protocol.change_state(self.protocol.PeerState.READY)
 
     def _get_peer_id_data(self) -> dict[str, Any]:
-        my_peer = self.protocol.my_peer
+        my_peer = self.protocol.my_identity
 
         if not self.should_relay_ipv6_entrypoints:
             entrypoints_as_str = my_peer.info.ipv4_entrypoints_as_str()
@@ -89,11 +92,11 @@ class PeerIdState(BaseState):
         protocol = self.protocol
         assert protocol.transport is not None
 
-        data = json_loads(payload)
-
         try:
+            data = json_loads(payload)
             peer = PublicPeer.create_from_json(data)
-        except ValueError as e:
+        except (ValueError, KeyError, TypeError) as e:
+            # XXX: `KeyError` and `TypeError` are for payloads with missing fields or with fields of the wrong type.
             protocol.send_error_and_close_connection(f'Unable to parse peer id. Reason: {str(e)}')
             return
 
@@ -112,7 +115,7 @@ class PeerIdState(BaseState):
                 protocol.send_error_and_close_connection('Connection rejected.')
             return
 
-        if peer.id == protocol.my_peer.id:
+        if peer.id in protocol.my_peer.ids:
             protocol.send_error_and_close_connection('Are you my clone?!')
             return
 
@@ -133,6 +136,18 @@ class PeerIdState(BaseState):
             certificate_valid = peer.validate_certificate(protocol)
             if not certificate_valid:
                 protocol.send_error_and_close_connection('Public keys from peer and certificate are not the same.')
+                return
+
+            # A peer with a post-quantum key runs a version that supports a post-quantum TLS key exchange, and so
+            # do we, so anything else is refused. Peers with RSA keys may be running older versions, which do not.
+            # XXX: TLS already selects the post-quantum group of `TLS_GROUPS` whenever the peer offers it, so this
+            #      only happens with a peer that has an ML-DSA key but does not offer that group.
+            tls_group = get_tls_group_name(protocol)
+            if peer.key_type != PeerKeyType.RSA and not is_post_quantum_tls_group(tls_group):
+                self.log.warn('TLS key exchange is not post-quantum', tls_group=tls_group)
+                protocol.send_error_and_close_connection(
+                    'A peer with an ML-DSA-87 key must use a post-quantum TLS key exchange.'
+                )
                 return
 
         # If it gets here, the peer is validated, and we are ready to start communicating.
